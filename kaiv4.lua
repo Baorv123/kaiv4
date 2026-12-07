@@ -169,7 +169,7 @@ local function getUserStateFromWeb(username)
 	return nil
 end
 
-local lastJoinSpamClock = 0
+local joinAttemptByJobId = {}
 
 local function spamJoinByJobId(targetJobId, targetPlaceId)
 	local jobId = tostring(targetJobId or ""):gsub("^%s+", ""):gsub("%s+$", "")
@@ -177,17 +177,21 @@ local function spamJoinByJobId(targetJobId, targetPlaceId)
 		return false
 	end
 
+	status("Join....")
+
 	local nowClock = os.clock()
-	if nowClock - lastJoinSpamClock < 5 then
-		return false
+	local lastAttempt = joinAttemptByJobId[jobId]
+	if lastAttempt and (nowClock - lastAttempt) < 5 then
+		return true
 	end
-	lastJoinSpamClock = nowClock
+
+	joinAttemptByJobId[jobId] = nowClock
 
 	local okBrowser, errBrowser = pcall(function()
 		game:GetService("ReplicatedStorage"):WaitForChild("__ServerBrowser"):InvokeServer("teleport", jobId)
 	end)
 	if okBrowser then
-		logEngInfo("JoinById", "Sent teleport request every 5s to JobId=" .. jobId)
+		logEngInfo("JoinById", "Attempt sent for JobId=" .. jobId .. " (next retry in 5s if still not joined)")
 		return true
 	end
 
@@ -197,10 +201,8 @@ local function spamJoinByJobId(targetJobId, targetPlaceId)
 	end)
 	if not okTele then
 		logEngError("JoinById", string.format("JobId=%s BrowserErr=%s TeleErr=%s", jobId, tostring(errBrowser), tostring(errTele)))
-		return false
 	end
 
-	logEngInfo("JoinById", "Fallback TeleportToPlaceInstance every 5s to JobId=" .. jobId)
 	return true
 end
 
@@ -1730,7 +1732,6 @@ followMainAccount = function()
 	local v2 = gettimeserver()
 	local v3 = nil
 	local targetPlace = nil
-	local followMain = nil
 
 	local mainAccounts = getActiveMainAccounts()
 	if #mainAccounts == 0 then
@@ -1754,7 +1755,6 @@ followMainAccount = function()
 				if not v3 then
 					v3 = jobid
 					targetPlace = placeid
-					followMain = v5
 				end
 			else
 				logEngInfo("FollowMain", string.format("Main '%s' offline or stale (age=%ds)", v5, v2 - time))
@@ -1763,7 +1763,6 @@ followMainAccount = function()
 	end
 
 	if not flag and v3 then
-		status("Spam joining main account (" .. tostring(followMain) .. ") every 5s...")
 		spamJoinByJobId(v3, targetPlace)
 	end
 
@@ -2009,7 +2008,6 @@ local function fn19()
 					if jobid == tostring(game.JobId) then
 						return true
 					end
-					status("Spam joining main (" .. v3 .. ") every 5s...")
 					spamJoinByJobId(jobid, v4.placeid)
 
 					return true
@@ -2044,7 +2042,6 @@ local function fn20()
 	end
 
 	if v2.fullmoon and (v2.trialStatus == "waiting_fullmoon" or v2.trialStatus == "trialing") then
-		status("Spam joining turn holder (" .. followTurnHolder .. ") every 5s...")
 		spamJoinByJobId(v2.jobid, v2.placeid)
 	end
 
@@ -2077,7 +2074,6 @@ local function fn21()
 	if tostring(v3.jobid) == tostring(game.JobId) then
 		return true
 	end
-	status("Spam joining turn holder (" .. v2 .. ") every 5s...")
 	spamJoinByJobId(v3.jobid, v3.placeid)
 
 	return true
@@ -2399,6 +2395,18 @@ local function fn31(arg, arg2, arg3)
 	Hop.API(arg, arg2, arg3)
 end
 
+-- A = Đỏ (Alpha), B = Xanh (Omega)
+local function parseGearOption(rawGear)
+	local s = string.lower(tostring(rawGear or "")):gsub("^%s+", ""):gsub("%s+$", "")
+	if s == "a" or s == "red" or s == "đỏ" or s == "do" or s == "alpha" then
+		return "Alpha", "A"
+	end
+	if s == "b" or s == "blue" or s == "xanh" or s == "omega" then
+		return "Omega", "B"
+	end
+	return "Alpha", "A"
+end
+
 checkgear = function()
 	local ok2, result2 = pcall(function()
 		return game:GetService("ReplicatedStorage").Remotes.CommF_:InvokeServer("TempleClock", "Check")
@@ -2407,51 +2415,39 @@ checkgear = function()
 	if ok2 and result2 and type(result2) == "table" then
 		if result2.HadPoint then
 			local str = tostring(getKurinianConfig().Main.Gear or "")
-
 			if str == "" then
 				str = "A-B-A"
 			end
 
-			local match, str2, str3 = str:match("^(.-)%-(.-)%-(.-)$")
-
-			if not (match and str2 and str3) then
-				str3 = "A"
-				str2 = "B"
-				match = "A"
+			local g2, g3, g4 = str:match("^%s*([^%-/]+)%s*[%-%/]+%s*([^%-/]+)%s*[%-%/]+%s*([^%-/]+)%s*$")
+			if not (g2 and g3 and g4) then
+				g2, g3, g4 = "A", "B", "A"
 			end
 
-			local function fn32(arg)
-				if not arg then
-					return "Alpha"
-				end
-				local match2 = string.lower(tostring(arg)):match("^%s*(.-)%s*$") or ""
-				if match2 == "đỏ" or match2 == "red" or match2 == "a" then
-					return "Alpha"
-				end
+			local gearChoices = {
+				[2] = select(1, parseGearOption(g2)),
+				[3] = select(1, parseGearOption(g3)),
+				[4] = select(1, parseGearOption(g4)),
+			}
 
-				if match2 == "xanh" or match2 == "blue" or match2 == "b" then
-					return "Omega"
-				end
-				return "Alpha"
-			end
-
-			local tbl7 = { [2] = fn32(match), [3] = fn32(str2), [4] = fn32(str3) }
-			local completed = result2.RaceDetails and result2.RaceDetails.Completed or 1
-			local str4 = (completed == 1 or completed == 5) and "Blank" or tbl7[completed] or "Alpha"
-			local a = result2.RaceDetails and result2.RaceDetails.A or 0
-			local b = result2.RaceDetails and result2.RaceDetails.B or 0
-			local str5 = "Gear" .. tostring(completed)
+			local completed = tonumber(result2.RaceDetails and result2.RaceDetails.Completed) or 1
+			local targetGear = (completed == 1 or completed == 5) and "Blank" or (gearChoices[completed] or "Alpha")
+			local a = tonumber(result2.RaceDetails and result2.RaceDetails.A) or 0
+			local b = tonumber(result2.RaceDetails and result2.RaceDetails.B) or 0
+			local gearName = "Gear" .. tostring(completed)
 
 			if a >= 2 then
-				game:GetService("ReplicatedStorage").Remotes.CommF_:InvokeServer("TempleClock", "SpendPoint", str5, "Omega")
+				game:GetService("ReplicatedStorage").Remotes.CommF_:InvokeServer("TempleClock", "SpendPoint", gearName, "Omega")
 			elseif b >= 2 then
-				game:GetService("ReplicatedStorage").Remotes.CommF_:InvokeServer("TempleClock", "SpendPoint", str5, "Alpha")
+				game:GetService("ReplicatedStorage").Remotes.CommF_:InvokeServer("TempleClock", "SpendPoint", gearName, "Alpha")
 			else
-				game:GetService("ReplicatedStorage").Remotes.CommF_:InvokeServer("TempleClock", "SpendPoint", str5, str4)
+				game:GetService("ReplicatedStorage").Remotes.CommF_:InvokeServer("TempleClock", "SpendPoint", gearName, targetGear)
 			end
 		end
 	end
 end
+
+Checkgear = checkgear
 
 CheckAlive = function(arg)
 	return arg and arg.Parent and arg:FindFirstChild("Humanoid") and arg:FindFirstChild("HumanoidRootPart") and arg:FindFirstChild("Humanoid").Health > 0
