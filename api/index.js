@@ -30,6 +30,8 @@ module.exports = function handler(req, res) {
       jobid: String(body.jobid || ""),
       placeid: String(body.placeid || ""),
       time: Number(body.time || Math.floor(Date.now() / 1000)),
+      fullmoon: Boolean(body.fullmoon),
+      trialStatus: String(body.trialStatus || ""),
     };
 
     store.set(user, entry);
