@@ -7,7 +7,11 @@ globalThis.__kaitunFullMoonStore = fullMoonStore;
 const turnStore = globalThis.__kaitunTurnStore || new Map();
 globalThis.__kaitunTurnStore = turnStore;
 
+const v3Store = globalThis.__kaitunV3Store || new Map();
+globalThis.__kaitunV3Store = v3Store;
+
 const FULLMOON_TTL_SEC = 15 * 60; // Giữ server Full Moon trong 15 phút
+const V3_SIGNAL_TTL_SEC = 10; // Tín hiệu bật V3 chỉ có hiệu lực trong 10 giây
 
 function parseBody(req) {
   let body = req.body;
@@ -34,6 +38,16 @@ function cleanFullMoonServers(nowSec) {
   return valid;
 }
 
+function getActiveV3Signal(key, nowSec) {
+  const item = v3Store.get(key);
+  if (!item) return null;
+  if (nowSec - Number(item.time || 0) > V3_SIGNAL_TTL_SEC) {
+    v3Store.delete(key);
+    return null;
+  }
+  return item;
+}
+
 module.exports = function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -46,6 +60,45 @@ module.exports = function handler(req, res) {
   const nowSec = Math.floor(Date.now() / 1000);
   const url = String(req.url || "");
   const type = String(req.query?.type || "").trim().toLowerCase();
+
+  // 0. Endpoint đồng bộ bật tộc V3 (?type=v3 hoặc /v3)
+  if (type === "v3" || url.includes("/v3")) {
+    if (req.method === "POST") {
+      const body = parseBody(req);
+      const targetKey = String(
+        body.jobid || body.key || body.room || req.query?.jobid || req.query?.key || "global"
+      ).trim();
+
+      const trigger = body.trigger !== false;
+      const entry = {
+        key: targetKey,
+        trigger,
+        triggeredBy: String(body.user || req.query?.user || ""),
+        time: Number(body.time || nowSec),
+        seq: Number(body.seq || nowSec),
+      };
+
+      if (trigger) {
+        v3Store.set(targetKey, entry);
+      } else {
+        v3Store.delete(targetKey);
+      }
+
+      return res.status(200).json({ ok: true, active: trigger, data: entry });
+    }
+
+    if (req.method === "GET") {
+      const targetKey = String(req.query?.jobid || req.query?.key || req.query?.room || "global").trim();
+      const activeSignal = getActiveV3Signal(targetKey, nowSec) || getActiveV3Signal("global", nowSec);
+      return res.status(200).json({
+        ok: true,
+        active: Boolean(activeSignal && activeSignal.trigger),
+        data: activeSignal || null,
+      });
+    }
+
+    return res.status(405).json({ ok: false, error: "Method not allowed" });
+  }
 
   // 1. Hỗ trợ Turn API (/api/turn/<key> hoặc ?type=turn&key=<key>)
   const turnMatch = url.match(/\/turn\/([^/?#]+)/);
