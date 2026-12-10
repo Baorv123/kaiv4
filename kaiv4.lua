@@ -363,7 +363,128 @@ end
 
 local joinAttemptByJobId = {}
 
-local function spamJoinByJobId(targetJobId, targetPlaceId)
+local function detectMoonVisualState()
+	local lighting = game:GetService("Lighting")
+	local clockTime = tonumber(lighting.ClockTime) or 0
+	local isNight = (clockTime >= 16 or clockTime < 5)
+	local moonPhase = lighting:GetAttribute("MoonPhase")
+	local moonImage = tostring(lighting:GetAttribute("MoonTextureId") or lighting:GetAttribute("MoonImage") or "")
+	local moonShape = ""
+
+	pcall(function()
+		local sky = lighting:FindFirstChildOfClass("Sky")
+		if sky then
+			if moonImage == "" and sky.MoonTextureId and tostring(sky.MoonTextureId) ~= "" then
+				moonImage = tostring(sky.MoonTextureId)
+			end
+			if moonShape == "" and sky.MoonAngularSize then
+				moonShape = "MoonSize:" .. tostring(sky.MoonAngularSize)
+			end
+		end
+	end)
+
+	local numPhase = tonumber(moonPhase)
+	if numPhase == 5 and moonShape == "" then
+		moonShape = "Full Moon"
+	elseif numPhase ~= nil and moonShape == "" then
+		moonShape = "Phase:" .. tostring(numPhase)
+	end
+
+	return {
+		moonPhase = moonPhase,
+		moonImage = moonImage,
+		moonShape = moonShape,
+		clockTime = clockTime,
+		isNight = isNight,
+		fullmoon = (numPhase == 5) and isNight,
+	}
+end
+
+local function deleteJobIdFromFullMoonApi(targetJobId, reasonText)
+	local cleanId = tostring(targetJobId or ""):gsub("^%s+", ""):gsub("%s+$", "")
+	if cleanId == "" then
+		return
+	end
+	getgenv().FailedJobIds = getgenv().FailedJobIds or {}
+	getgenv().FailedJobIds[cleanId] = tick()
+
+	local cfg = getKurinianConfig()
+	pcall(function()
+		sendWebRequest({
+			Url = cfg.ApiBaseUrl .. "?type=fullmoon",
+			Method = "POST",
+			Headers = { ["Content-Type"] = "application/json" },
+			Body = game:GetService("HttpService"):JSONEncode({
+				action = "delete",
+				delete = true,
+				jobid = cleanId,
+				reason = tostring(reasonText or "join_failed"),
+				time = os.time(),
+			}),
+		})
+	end)
+end
+
+if not getgenv()._kaiv4FullMoonTeleFailHooked then
+	getgenv()._kaiv4FullMoonTeleFailHooked = true
+	pcall(function()
+		game:GetService("TeleportService").TeleportInitFailed:Connect(function(plr, teleportResult)
+			if plr == game:GetService("Players").LocalPlayer then
+				local tried = getgenv()._kaiv4LastFullMoonJobId
+				if tried and tostring(teleportResult) ~= "Enum.TeleportResult.Success" then
+					deleteJobIdFromFullMoonApi(tried, tostring(teleportResult))
+				end
+			end
+		end)
+	end)
+end
+
+local function reportAnyServerStateToApi(force)
+	local nowClock = os.clock()
+	if not force and (getgenv()._kaiv4LastMoonReportClock and (nowClock - getgenv()._kaiv4LastMoonReportClock) < 15) then
+		return
+	end
+	getgenv()._kaiv4LastMoonReportClock = nowClock
+
+	local jobId = tostring(game.JobId or "")
+	if jobId == "" then
+		return
+	end
+
+	local playersCount = #game:GetService("Players"):GetPlayers()
+	if playersCount >= 200 then
+		deleteJobIdFromFullMoonApi(jobId, "full_200")
+		return
+	end
+
+	local moonInfo = detectMoonVisualState()
+	local cfg = getKurinianConfig()
+	local payload = {
+		jobid = jobId,
+		placeid = tostring(game.PlaceId or "7449423635"),
+		players = playersCount,
+		moonPhase = moonInfo.moonPhase,
+		moonImage = moonInfo.moonImage,
+		moonShape = moonInfo.moonShape,
+		clockTime = moonInfo.clockTime,
+		isNight = moonInfo.isNight,
+		fullmoon = moonInfo.fullmoon,
+		user = tostring(game:GetService("Players").LocalPlayer.Name or ""),
+		time = os.time(),
+	}
+
+	pcall(function()
+		sendWebRequest({
+			Url = cfg.ApiBaseUrl .. "?type=fullmoon",
+			Method = "POST",
+			Headers = { ["Content-Type"] = "application/json" },
+			Body = game:GetService("HttpService"):JSONEncode(payload),
+		})
+	end)
+end
+
+local spamJoinByJobId
+spamJoinByJobId = function(targetJobId, targetPlaceId)
 	local jobId = tostring(targetJobId or ""):gsub("^%s+", ""):gsub("%s+$", "")
 	if jobId == "" or jobId == tostring(game.JobId) then
 		return false
@@ -392,6 +513,7 @@ local function spamJoinByJobId(targetJobId, targetPlaceId)
 		game:GetService("TeleportService"):TeleportToPlaceInstance(placeId, jobId, game.Players.LocalPlayer)
 	end)
 	if not okTele then
+		deleteJobIdFromFullMoonApi(jobId, "teleport_failed")
 		logEngError("JoinById", string.format("JobId=%s BrowserErr=%s TeleErr=%s", jobId, tostring(errBrowser), tostring(errTele)))
 	end
 
@@ -2227,12 +2349,18 @@ local function fn18(arg)
 		return
 	end
 
-	local fmNow = isfullmoon()
+	local moonInfo = detectMoonVisualState()
 	postUserStateToWeb(curName, {
 		jobid = tostring(game.JobId or ""),
 		placeid = tostring(game.PlaceId or ""),
+		players = #game:GetService("Players"):GetPlayers(),
 		time = gettimeserver(),
-		fullmoon = fmNow,
+		clockTime = moonInfo.clockTime,
+		moonPhase = moonInfo.moonPhase,
+		moonImage = moonInfo.moonImage,
+		moonShape = moonInfo.moonShape,
+		isNight = moonInfo.isNight,
+		fullmoon = moonInfo.fullmoon,
 		trialStatus = arg,
 	})
 end
@@ -2466,6 +2594,7 @@ end
 local flag = false
 
 local function tryJoinFromCustomFullMoonApi()
+	reportAnyServerStateToApi(false)
 	local cfg = getKurinianConfig()
 	local url = cfg.ApiBaseUrl .. "?type=fullmoon"
 	local code, body = sendWebRequest({ Url = url, Method = "GET" })
@@ -2475,20 +2604,33 @@ local function tryJoinFromCustomFullMoonApi()
 	local okDec, decoded = pcall(function()
 		return game:GetService("HttpService"):JSONDecode(body)
 	end)
-	if not okDec or type(decoded) ~= "table" or type(decoded.servers) ~= "table" then
+	if not okDec or type(decoded) ~= "table" then
 		return false
 	end
-	for _, srv in ipairs(decoded.servers) do
+	local list = (type(decoded.readyServers) == "table" and #decoded.readyServers > 0) and decoded.readyServers or decoded.servers
+	if type(list) ~= "table" then
+		return false
+	end
+	for _, srv in ipairs(list) do
 		local jid = tostring(srv.jobid or srv.joinId or "")
-		if jid ~= "" and jid ~= tostring(game.JobId) and not getgenv().FailedJobIds[jid] and srv.fullmoon ~= false then
+		local playersCount = tonumber(srv.players) or 0
+		local isReadyNightFM = (srv.readyNow == true) or (srv.fullmoon == true and srv.isNight ~= false)
+		if jid ~= "" and jid ~= tostring(game.JobId) and not getgenv().FailedJobIds[jid] and playersCount < 200 and isReadyNightFM then
+			getgenv()._kaiv4LastFullMoonJobId = jid
 			local okTele = pcall(function()
 				game:GetService("ReplicatedStorage"):WaitForChild("__ServerBrowser"):InvokeServer("teleport", jid)
 			end)
 			if okTele then
-				logEngInfo("FullMoonAPI", "Hopping to reported Full Moon server: " .. jid)
-				return true
+				task.wait(2)
+				if tostring(game.JobId) == jid or getgenv().FailedJobIds[jid] then
+					deleteJobIdFromFullMoonApi(jid, "join_unsuccessful")
+				else
+					logEngInfo("FullMoonAPI", "Hopping to night Full Moon server: " .. jid)
+					return true
+				end
+			else
+				deleteJobIdFromFullMoonApi(jid, "teleport_error")
 			end
-			getgenv().FailedJobIds[jid] = tick()
 		end
 	end
 	return false
@@ -3764,6 +3906,7 @@ if not getgenv()._mainStatusLoopStarted then
 		while wait(1) do
 			isaccmain, tbl2 = rebuildAccountSets()
 			syncAccountRoleDisplay()
+			pcall(reportAnyServerStateToApi, false)
 			if isaccmain[game.Players.LocalPlayer.Name] then
 				local str
 
