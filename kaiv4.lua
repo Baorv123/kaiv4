@@ -3,7 +3,7 @@ local function getKurinianConfig()
 		getgenv().Kurinian = {}
 	end
 	local cfg = getgenv().Kurinian
-	cfg.ApiBaseUrl = tostring(cfg.ApiBaseUrl or "https://kaiv4-auto.vercel.app/api"):gsub("/+$", "")
+	cfg.ApiBaseUrl = tostring(cfg.ApiBaseUrl or "https://kaiv4-autoz.vercel.app/api"):gsub("/+$", "")
 	if cfg.AutoHopFullMoon == nil then
 		cfg.AutoHopFullMoon = false
 	end
@@ -31,7 +31,6 @@ local function getKurinianConfig()
 	cfg.Webhook.DoneTier = cfg.Webhook.DoneTier == true
 	return cfg
 end
-
 
 local SETTINGS_FILE_PATH = "meyyhub/kaiv4_settings.json"
 
@@ -307,6 +306,59 @@ local function getUserStateFromWeb(username)
 		return decoded.data
 	end
 	return nil
+end
+
+local lastV3PostClock = 0
+local lastHandledV3Seq = 0
+
+local function fireLocalV3Remote()
+	pcall(function()
+		game:GetService("ReplicatedStorage").Remotes.CommE:FireServer("ActivateAbility")
+	end)
+end
+
+local function sendTriggerV3Api()
+	local nowClock = os.clock()
+	if (nowClock - lastV3PostClock) < 2 then
+		return
+	end
+	lastV3PostClock = nowClock
+
+	local cfg = getKurinianConfig()
+	local url = cfg.ApiBaseUrl .. "?type=v3"
+	local payload = {
+		jobid = tostring(game.JobId or ""),
+		user = tostring(game.Players.LocalPlayer.Name or ""),
+		trigger = true,
+		time = os.time(),
+		seq = os.clock(),
+	}
+	sendWebRequest({
+		Url = url,
+		Method = "POST",
+		Headers = { ["Content-Type"] = "application/json" },
+		Body = game:GetService("HttpService"):JSONEncode(payload),
+	})
+end
+
+local function checkAndFireV3FromApi()
+	local cfg = getKurinianConfig()
+	local jobEnc = game:GetService("HttpService"):UrlEncode(tostring(game.JobId or ""))
+	local url = string.format("%s?type=v3&jobid=%s", cfg.ApiBaseUrl, jobEnc)
+	local code, body = sendWebRequest({ Url = url, Method = "GET" })
+	if code < 200 or code >= 300 or body == "" then
+		return
+	end
+	local ok, decoded = pcall(function()
+		return game:GetService("HttpService"):JSONDecode(body)
+	end)
+	if ok and type(decoded) == "table" and decoded.active and type(decoded.data) == "table" then
+		local seq = tonumber(decoded.data.seq or decoded.data.time) or 0
+		if seq > lastHandledV3Seq then
+			lastHandledV3Seq = seq
+			fireLocalV3Remote()
+		end
+	end
 end
 
 local joinAttemptByJobId = {}
@@ -2450,6 +2502,7 @@ Hop.API = function(arg, arg2, arg3)
 		if tryJoinFromCustomFullMoonApi() then
 			return true
 		end
+		return false
 	end
 	arg2 = arg2 or 12
 	arg3 = arg3 or 25
@@ -3726,6 +3779,16 @@ if not getgenv()._mainStatusLoopStarted then
 	end)
 end
 
+if not getgenv()._v3ApiWatcherStarted then
+	getgenv()._v3ApiWatcherStarted = true
+
+	spawn(function()
+		while wait(0.4) do
+			pcall(checkAndFireV3FromApi)
+		end
+	end)
+end
+
 local function fn32(arg)
 	if not game.Players.LocalPlayer.Character or not game.Players.LocalPlayer.Character:FindFirstChild("HumanoidRootPart") then
 		return false
@@ -4082,11 +4145,12 @@ spawn(function()
 
 								if isaccmain[game.Players.LocalPlayer.Name] then
 									pcall(function()
-										game:GetService("ReplicatedStorage").Remotes.CommE:FireServer("ActivateAbility")
+										sendTriggerV3Api()
+										fireLocalV3Remote()
 										status("Enabling V3 ability")
 									end)
 								elseif isshouldturnonability() then
-									game:GetService("ReplicatedStorage").Remotes.CommE:FireServer("ActivateAbility")
+									fireLocalV3Remote()
 								end
 							end
 						else
