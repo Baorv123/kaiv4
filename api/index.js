@@ -10,8 +10,14 @@ globalThis.__kaitunTurnStore = turnStore;
 const v3Store = globalThis.__kaitunV3Store || new Map();
 globalThis.__kaitunV3Store = v3Store;
 
-const FULLMOON_TTL_SEC = 15 * 60; // Giữ server Full Moon trong 15 phút
+const FULLMOON_TTL_SEC = 15 * 60; // Giữ bản ghi server tối đa 15 phút nếu không cập nhật
 const V3_SIGNAL_TTL_SEC = 10; // Tín hiệu bật V3 chỉ có hiệu lực trong 10 giây
+
+// Chu kỳ ngày/đêm & chu kỳ trăng trong game (1 ngày+đêm ~ 1320s = 22 phút, mỗi giờ game ~ 55s)
+const SEC_PER_DAY_CYCLE = 1320;
+const SEC_PER_GAME_HOUR = 55;
+const NIGHT_DURATION_SEC = 715; // Từ 16:00 -> 05:00 = 13 giờ game (~12 phút trời tối)
+const FULL_8_NIGHTS_SEC = SEC_PER_DAY_CYCLE * 8; // 10560s (~176 phút) cho 1 vòng 8 đêm quay lại Full Moon
 
 function parseBody(req) {
   let body = req.body;
@@ -25,16 +31,120 @@ function parseBody(req) {
   return body && typeof body === "object" ? body : {};
 }
 
+// Kiểm tra giờ game có đang là trời tối hay không (16:00 -> 05:00)
+function isNightClock(clockTime) {
+  const c = Number(clockTime);
+  if (Number.isNaN(c)) return false;
+  return c >= 16 || c < 5;
+}
+
+// Chuẩn hóa pha trăng từ attribute hoặc mô tả hình ảnh/tên pha trăng nếu có
+function normalizeMoonPhase(moonPhase, moonShape) {
+  if (moonPhase !== undefined && moonPhase !== null && moonPhase !== "") {
+    const n = Number(moonPhase);
+    if (!Number.isNaN(n)) return n;
+  }
+  const label = String(moonShape || "").toLowerCase().trim();
+  if (!label) return null;
+  if (label.includes("full") || label.includes("trăng tròn") || label.includes("4/4")) return 5;
+  if (label.includes("waning gibbous") || label.includes("khuyết dần")) return 6;
+  if (label.includes("third quarter") || label.includes("last quarter") || label.includes("bán nguyệt cuối")) return 7;
+  if (label.includes("waning crescent") || label.includes("lưỡi liềm cuối")) return 8;
+  if (label.includes("new moon") || label.includes("không trăng") || label.includes("0/4")) return 1;
+  if (label.includes("waxing crescent") || label.includes("lưỡi liềm đầu")) return 2;
+  if (label.includes("first quarter") || label.includes("bán nguyệt đầu")) return 3;
+  if (label.includes("waxing gibbous") || label.includes("khuyết đầu")) return 4;
+  return null;
+}
+
+// Tính cửa sổ thời gian bắt đầu & kết thúc đêm Full Moon gần nhất dựa trên clockTime, pha trăng và sáng/tối
+function computeFullMoonWindow(clockTime, moonPhase, reportedAt, isNightFlag) {
+  const clock = Number.isNaN(Number(clockTime)) ? 12 : Number(clockTime);
+  const nightNow = typeof isNightFlag === "boolean" ? isNightFlag : isNightClock(clock);
+  const phase = typeof moonPhase === "number" && !Number.isNaN(moonPhase) ? moonPhase : null;
+
+  // Ước lượng số giây đã trôi qua kể từ mốc đầu đêm (16:00) của chu kỳ hiện tại
+  const hoursSince16 = clock >= 16 ? (clock - 16) : (clock + 8);
+  const currentNightStartAt = Number(reportedAt || Math.floor(Date.now() / 1000)) - Math.floor(hoursSince16 * SEC_PER_GAME_HOUR);
+
+  let nightsOffset = 0;
+  if (phase !== null) {
+    if (phase === 5) {
+      // Đang ở chu kỳ của Full Moon: nếu đang tối thì đêm nay luôn, nếu đã qua đêm sang sáng thì đợi vòng tiếp theo
+      nightsOffset = nightNow ? 0 : 8;
+    } else if (phase < 5) {
+      nightsOffset = Math.max(1, 5 - phase);
+    } else {
+      nightsOffset = Math.max(1, (8 - phase) + 5);
+    }
+  } else {
+    nightsOffset = nightNow ? 0 : 1;
+  }
+
+  const fmStartAt = currentNightStartAt + nightsOffset * SEC_PER_DAY_CYCLE;
+  const fmEndAt = fmStartAt + NIGHT_DURATION_SEC;
+  return { fmStartAt, fmEndAt, nightNow, phase };
+}
+
+// Tự động cập nhật theo thời gian thực: nếu đêm FM đã trôi qua thì tự cộng vòng 8 đêm tiếp theo
+function evaluateServerMoonState(item, nowSec) {
+  let fmStartAt = Number(item.fmStartAt || nowSec);
+  let fmEndAt = Number(item.fmEndAt || (fmStartAt + NIGHT_DURATION_SEC));
+
+  if (nowSec >= fmEndAt) {
+    const passedCycles = Math.floor((nowSec - fmEndAt) / FULL_8_NIGHTS_SEC) + 1;
+    fmStartAt += passedCycles * FULL_8_NIGHTS_SEC;
+    fmEndAt += passedCycles * FULL_8_NIGHTS_SEC;
+  }
+
+  const isNightWindow = nowSec >= fmStartAt && nowSec < fmEndAt;
+  const isFullMoonPhase = Number(item.moonPhase) === 5 || Boolean(item.rawFullmoon);
+  const readyNow = Boolean(isNightWindow && isFullMoonPhase);
+  const secondsUntilFullMoon = readyNow ? 0 : Math.max(0, fmStartAt - nowSec);
+  const secondsLeftInNight = isNightWindow ? Math.max(0, fmEndAt - nowSec) : 0;
+
+  return {
+    fmStartAt,
+    fmEndAt,
+    isNight: isNightWindow,
+    fullmoon: readyNow,
+    readyNow,
+    secondsUntilFullMoon,
+    secondsLeftInNight,
+  };
+}
+
 function cleanFullMoonServers(nowSec) {
   const valid = [];
   for (const [jobid, item] of fullMoonStore.entries()) {
-    if (!item || nowSec - Number(item.time || 0) > FULLMOON_TTL_SEC) {
+    if (!item || Number(item.players || 0) >= 200) {
       fullMoonStore.delete(jobid);
-    } else {
-      valid.push(item);
+      continue;
     }
+    if (nowSec - Number(item.time || 0) > FULLMOON_TTL_SEC) {
+      fullMoonStore.delete(jobid);
+      continue;
+    }
+
+    const evalState = evaluateServerMoonState(item, nowSec);
+    item.fmStartAt = evalState.fmStartAt;
+    item.fmEndAt = evalState.fmEndAt;
+    item.fullmoon = evalState.fullmoon;
+    item.readyNow = evalState.readyNow;
+    item.secondsUntilFullMoon = evalState.secondsUntilFullMoon;
+    item.secondsLeftInNight = evalState.secondsLeftInNight;
+
+    valid.push({
+      ...item,
+      ...evalState,
+    });
   }
-  valid.sort((a, b) => Number(b.time || 0) - Number(a.time || 0));
+
+  // Lọc server đang tối + Full Moon lên trước, sau đó sắp xếp theo thời gian đếm ngược tới FM tăng dần
+  valid.sort((a, b) => {
+    if (a.readyNow !== b.readyNow) return a.readyNow ? -1 : 1;
+    return Number(a.secondsUntilFullMoon || 0) - Number(b.secondsUntilFullMoon || 0);
+  });
   return valid;
 }
 
@@ -122,7 +232,7 @@ module.exports = function handler(req, res) {
     return res.status(405).json({ ok: false, error: "Method not allowed" });
   }
 
-  // 2. Endpoint danh sách server Full Moon (?type=fullmoon hoặc /fullmoon)
+  // 2. Endpoint danh sách server & trạng thái chu kỳ trăng (?type=fullmoon hoặc /fullmoon)
   if (type === "fullmoon" || url.includes("/fullmoon")) {
     if (req.method === "POST") {
       const body = parseBody(req);
@@ -130,26 +240,51 @@ module.exports = function handler(req, res) {
       if (!jobid) {
         return res.status(400).json({ ok: false, error: "Missing jobid" });
       }
-      const entry = {
+
+      const players = Number(body.players || 0);
+      const isFullServer = body.full === true || body.delete === true || body.action === "delete" || players >= 200;
+
+      // Xóa ngay trên API nếu join không thành công hoặc server full 200
+      if (isFullServer) {
+        fullMoonStore.delete(jobid);
+        return res.status(200).json({ ok: true, deleted: jobid, servers: cleanFullMoonServers(nowSec) });
+      }
+
+      const reportedAt = Number(body.time || body.reportedAt || nowSec);
+      const clockTime = body.clockTime !== undefined ? Number(body.clockTime) : 12;
+      const moonPhase = normalizeMoonPhase(body.moonPhase, body.moonShape || body.moonLabel);
+      const rawNight = typeof body.isNight === "boolean" ? body.isNight : isNightClock(clockTime);
+      const { fmStartAt, fmEndAt } = computeFullMoonWindow(clockTime, moonPhase, reportedAt, rawNight);
+
+      const baseRecord = {
         jobid,
         joinId: jobid,
         placeid: String(body.placeid || "7449423635"),
-        players: Number(body.players || 0),
-        fullmoon: body.fullmoon !== false,
+        players,
+        moonPhase,
+        clockTime,
+        rawFullmoon: Boolean(body.fullmoon),
         reportedBy: String(body.user || req.query?.user || ""),
-        time: Number(body.time || nowSec),
+        time: reportedAt,
+        fmStartAt,
+        fmEndAt,
       };
-      if (entry.fullmoon) {
-        fullMoonStore.set(jobid, entry);
-      } else {
-        fullMoonStore.delete(jobid);
-      }
+
+      const evalState = evaluateServerMoonState(baseRecord, nowSec);
+      const entry = {
+        ...baseRecord,
+        ...evalState,
+      };
+
+      // Nhận mọi server hợp lệ (< 200 người), để web/API tự phân loại và đếm ngược
+      fullMoonStore.set(jobid, entry);
       return res.status(200).json({ ok: true, data: entry });
     }
 
     if (req.method === "GET") {
       const servers = cleanFullMoonServers(nowSec);
-      return res.status(200).json({ ok: true, servers });
+      const readyServers = servers.filter((s) => s.readyNow === true);
+      return res.status(200).json({ ok: true, now: nowSec, readyServers, servers });
     }
 
     return res.status(405).json({ ok: false, error: "Method not allowed" });
@@ -166,29 +301,46 @@ module.exports = function handler(req, res) {
     const jobid = String(body.jobid || "").trim();
     const placeid = String(body.placeid || "");
     const time = Number(body.time || nowSec);
-    const fullmoon = Boolean(body.fullmoon);
+    const clockTime = body.clockTime !== undefined ? Number(body.clockTime) : 12;
+    const moonPhase = normalizeMoonPhase(body.moonPhase, body.moonShape);
+    const isNight = typeof body.isNight === "boolean" ? body.isNight : isNightClock(clockTime);
+    const fullmoon = Boolean(body.fullmoon && isNight);
     const trialStatus = String(body.trialStatus || "");
+    const players = Number(body.players || 0);
 
     const entry = {
       jobid,
       placeid,
       time,
+      clockTime,
+      moonPhase,
+      isNight,
       fullmoon,
       trialStatus,
     };
 
     store.set(user, entry);
 
-    // Tự động lưu server vào pool Full Moon nếu acc đang ở server Full Moon
-    if (fullmoon && jobid) {
-      fullMoonStore.set(jobid, {
+    // Tự động lưu bất kỳ server nào (< 200 người) vào store để web tự theo dõi & đếm ngược
+    if (jobid && players < 200) {
+      const { fmStartAt, fmEndAt } = computeFullMoonWindow(clockTime, moonPhase, time, isNight);
+      const baseRecord = {
         jobid,
         joinId: jobid,
         placeid: placeid || "7449423635",
-        players: Number(body.players || 0),
-        fullmoon: true,
+        players,
+        moonPhase,
+        clockTime,
+        rawFullmoon: Boolean(body.fullmoon),
         reportedBy: user,
         time,
+        fmStartAt,
+        fmEndAt,
+      };
+      const evalState = evaluateServerMoonState(baseRecord, nowSec);
+      fullMoonStore.set(jobid, {
+        ...baseRecord,
+        ...evalState,
       });
     }
 
