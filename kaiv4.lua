@@ -11,7 +11,7 @@ local function getKurinianConfig()
 		cfg.AutoExecute = false
 	end
 	if cfg.AutoTrain == nil then
-		cfg.AutoTrain = true
+		cfg.AutoTrain = false
 	end
 	cfg.ScriptUrl = tostring(cfg.ScriptUrl or "https://raw.githubusercontent.com/Baorv123/kaiv4/refs/heads/main/kaiv4.lua")
 	cfg.FPS = tonumber(cfg.FPS) or 60
@@ -82,7 +82,7 @@ local function initKaiv4SettingsState()
 		if saved.AutoTrain ~= nil then
 			getgenv().Kaiv4AutoTrain = (saved.AutoTrain == true)
 		else
-			getgenv().Kaiv4AutoTrain = (cfg.AutoTrain ~= false)
+			getgenv().Kaiv4AutoTrain = (cfg.AutoTrain == true)
 		end
 	end
 	cfg.AutoHopFullMoon = getgenv().Kaiv4AutoHopFullMoon == true
@@ -2112,9 +2112,27 @@ local function fn9(arg)
 	return true
 end
 
+local function hasV4Unlocked()
+	local char = game:GetService("Players").LocalPlayer.Character
+	if char and char:FindFirstChild("RaceTransformed") then
+		return true
+	end
+	local tierVal = tonumber(game:GetService("Players").LocalPlayer.Data.Race.C.Value) or 0
+	if tierVal >= 1 then
+		return true
+	end
+	local okLv, raceLv = pcall(function()
+		return game:GetService("ReplicatedStorage").Remotes.CommF_:InvokeServer("getRaceLevel")
+	end)
+	if okLv and tonumber(raceLv) == 4 then
+		return true
+	end
+	return false
+end
+
 trialable = function()
-	local n = game.Players.LocalPlayer.Data.Race.C.Value or 0
-	if n >= 6 or fn6(n) then
+	local n = tonumber(game.Players.LocalPlayer.Data.Race.C.Value) or 0
+	if n >= 6 or (n >= 1 and fn6(n)) then
 		return false
 	end
 
@@ -2122,11 +2140,9 @@ trialable = function()
 		return false, "same_race_ally"
 	end
 
-	if not game.Players.LocalPlayer.Character:FindFirstChild("RaceTransformed") then
-		if checkbackpack(tbl5[game:GetService("Players").LocalPlayer.Data.Race.Value]) then
-			return true
-		end
-		return false
+	-- Nếu đang ở V3 (chưa mở khóa V4), luôn ưu tiên đi Trial để thức tỉnh V4, tuyệt đối không bắt Auto Train
+	if not hasV4Unlocked() then
+		return true, "v3_to_v4"
 	end
 
 	local v2, v3, v4 = fn8()
@@ -2171,6 +2187,22 @@ gettimeserver = function()
 	return os.time()
 end
 
+local function isValidFreshOnlineEntry(entry, nowTs)
+	if type(entry) ~= "table" then
+		return false
+	end
+	local jobid = tostring(entry.jobid or ""):gsub("^%s+", ""):gsub("%s+$", "")
+	local t = tonumber(entry.time) or 0
+	if jobid == "" or t <= 0 then
+		return false
+	end
+	-- Chỉ coi acc đang online thực sự nếu vừa báo trạng thái trong vòng 25 giây gần nhất
+	if (nowTs - t) > 25 or (nowTs - t) < -30 then
+		return false
+	end
+	return true
+end
+
 followMainAccount = function()
 	isaccmain, tbl2 = rebuildAccountSets()
 	if isaccmain[game.Players.LocalPlayer.Name] then
@@ -2189,24 +2221,21 @@ followMainAccount = function()
 
 	for _, v5 in ipairs(mainAccounts) do
 		local entry = getUserStateFromWeb(v5)
-		if type(entry) == "table" then
+		if isValidFreshOnlineEntry(entry, v2) then
 			local jobid = tostring(entry.jobid or "")
 			local placeid = tonumber(entry.placeid) or tonumber(game.PlaceId)
-			local time = tonumber(entry.time) or 0
 
-			if jobid ~= "" and time > 0 and (v2 - time) < 120 then
-				if jobid == tostring(game.JobId) then
-					flag = true
-					return true
-				end
-
-				if not v3 then
-					v3 = jobid
-					targetPlace = placeid
-				end
-			else
-				logEngInfo("FollowMain", string.format("Main '%s' offline or stale (age=%ds)", v5, v2 - time))
+			if jobid == tostring(game.JobId) then
+				flag = true
+				return true
 			end
+
+			if not v3 and (entry.fullmoon == true or entry.trialStatus == "waiting_fullmoon" or entry.trialStatus == "trialing" or isAutoHopFullMoonEnabled()) then
+				v3 = jobid
+				targetPlace = placeid
+			end
+		else
+			logEngInfo("FollowMain", string.format("Main '%s' offline or not in game yet", v5))
 		end
 	end
 
@@ -2452,21 +2481,17 @@ local function fn19()
 	for _, v3 in ipairs(getActiveMainAccounts()) do
 		local v4 = fn17(v3)
 
-		if v4 then
+		if isValidFreshOnlineEntry(v4, v2) then
 			local jobid = tostring(v4.jobid or "")
-			local time = tonumber(v4.time) or 0
-			local fullmoon = v4.fullmoon
-			local trialStatus = v4.trialStatus
+			local fullmoon = v4.fullmoon == true
+			local trialStatus = tostring(v4.trialStatus or "")
 
-			if jobid ~= "" and time > 0 and (v2 - time) < 120 then
-				if fullmoon and (trialStatus == "waiting_fullmoon" or trialStatus == "trialing") then
-					if jobid == tostring(game.JobId) then
-						return true
-					end
-					spamJoinByJobId(jobid, v4.placeid)
-
+			if fullmoon and (trialStatus == "waiting_fullmoon" or trialStatus == "trialing") then
+				if jobid == tostring(game.JobId) then
 					return true
 				end
+				spamJoinByJobId(jobid, v4.placeid)
+				return true
 			end
 		end
 	end
@@ -2484,11 +2509,7 @@ local function fn20()
 		return true
 	end
 	local v2 = fn17(followTurnHolder)
-	if not v2 or not v2.jobid or not v2.time then
-		return false
-	end
-	local time = tonumber(v2.time) or 0
-	if gettimeserver() - time >= 120 then
+	if not isValidFreshOnlineEntry(v2, gettimeserver()) then
 		return false
 	end
 
@@ -2496,7 +2517,7 @@ local function fn20()
 		return true
 	end
 
-	if v2.fullmoon and (v2.trialStatus == "waiting_fullmoon" or v2.trialStatus == "trialing") then
+	if v2.fullmoon == true and (v2.trialStatus == "waiting_fullmoon" or v2.trialStatus == "trialing") then
 		spamJoinByJobId(v2.jobid, v2.placeid)
 	end
 
@@ -2518,20 +2539,19 @@ local function fn21()
 		return false
 	end
 	local v3 = fn17(v2)
-	if not v3 or not v3.jobid or not v3.time then
-		return false
-	end
-	local time = tonumber(v3.time) or 0
-	if gettimeserver() - time >= 120 then
+	if not isValidFreshOnlineEntry(v3, gettimeserver()) then
 		return false
 	end
 
 	if tostring(v3.jobid) == tostring(game.JobId) then
 		return true
 	end
-	spamJoinByJobId(v3.jobid, v3.placeid)
+	if v3.fullmoon == true or v3.trialStatus == "waiting_fullmoon" or v3.trialStatus == "trialing" or isAutoHopFullMoonEnabled() then
+		spamJoinByJobId(v3.jobid, v3.placeid)
+		return true
+	end
 
-	return true
+	return false
 end
 
 local function fn22()
@@ -2540,9 +2560,15 @@ local function fn22()
 		return
 	end
 	fn18("trial_done")
-	status("Trial finished! Next: " .. (fn15() or "?") .. " | Hopping for training...")
-	task.wait(2)
-	Hop.A(8)
+	local nextAcc = fn15() or "?"
+	if isAutoHopFullMoonEnabled() then
+		status("Trial finished! Next: " .. nextAcc .. " | Hopping...")
+		task.wait(2)
+		Hop.A(8)
+	else
+		status("Trial finished! Next: " .. nextAcc .. " (Auto Hop OFF)")
+		task.wait(2)
+	end
 end
 
 local n2 = 0
@@ -2600,7 +2626,9 @@ local function fn26()
 		n2 = tick()
 		status("Done Tier " .. n6 .. " -> Skip, Next: " .. (v3 or "?"))
 		task.wait(2)
-		Hop.A(8)
+		if isAutoHopFullMoonEnabled() then
+			Hop.A(8)
+		end
 		return true
 	end
 
@@ -2671,6 +2699,9 @@ end
 local flag = false
 
 local function tryJoinFromCustomFullMoonApi()
+	if not isAutoHopFullMoonEnabled() then
+		return false
+	end
 	reportAnyServerStateToApi(false)
 	local cfg = getKurinianConfig()
 	local url = cfg.ApiBaseUrl .. "?type=fullmoon"
@@ -2879,6 +2910,10 @@ Hop.API = function(arg, arg2, arg3)
 end
 
 Hop.A = function(arg)
+	if not isAutoHopFullMoonEnabled() then
+		logEngInfo("Hop.A", "Skipped server hop because Auto Hop Full Moon is OFF")
+		return
+	end
 	local n6 = arg or 8
 	local v3 = game
 
@@ -3988,7 +4023,7 @@ if not getgenv()._mainStatusLoopStarted then
 				local str
 
 				if fn16() then
-					str = isfullmoon() and "trialing" or "waiting_fullmoon"
+					str = (isnight() and isfullmoon()) and "trialing" or "waiting_fullmoon"
 				else
 					str = "training"
 				end
@@ -4053,7 +4088,7 @@ spawn(function()
 		local flag3 = isnight() and isfullmoon() or false
 
 		if flag2 and not flag3 then
-			status("Follow main (Helper account)")
+			status("Waiting Full Moon (Helper)")
 
 			if fn25() then
 				if not fn21() then
@@ -4067,6 +4102,11 @@ spawn(function()
 		end
 
 		if not v4 and not flag2 then
+			if not hasV4Unlocked() then
+				status("V3 Ready - Waiting Full Moon for Trial")
+				continue
+			end
+
 			if not isAutoTrainEnabled() then
 				status("Auto Train OFF")
 				continue
@@ -4122,7 +4162,7 @@ spawn(function()
 
 				for _, v7 in pairs(v6) do
 					if checkmob_(v7) then
-						if fn32(500) then
+						if fn32(500) and isAutoHopFullMoonEnabled() then
 							Hop.A(7)
 						end
 
@@ -4405,6 +4445,11 @@ spawn(function()
 				status("Waiting Full Moon...")
 			end
 		else
+			if not hasV4Unlocked() then
+				status("V3 Ready - Waiting Turn / Full Moon")
+				continue
+			end
+
 			if not isAutoTrainEnabled() then
 				status("Auto Train OFF")
 				continue
@@ -4569,7 +4614,7 @@ dropdown = function(arg, arg2)
 		end
 
 		result3[arg2.Title] = arg3
-		writefile("meyyhub/kaitunv4.json", game.HttpService:JSONEncode(result3))
+		writefile("meyyhub/kaitunv4.json", game:GetService("HttpService"):JSONEncode(result3))
 	end
 
 	return (arg:Dropdown(arg2))
