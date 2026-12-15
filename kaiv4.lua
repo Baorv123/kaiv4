@@ -10,6 +10,9 @@ local function getKurinianConfig()
 	if cfg.AutoExecute == nil then
 		cfg.AutoExecute = false
 	end
+	if cfg.AutoTrain == nil then
+		cfg.AutoTrain = true
+	end
 	cfg.ScriptUrl = tostring(cfg.ScriptUrl or "https://raw.githubusercontent.com/Baorv123/kaiv4/refs/heads/main/kaiv4.lua")
 	cfg.FPS = tonumber(cfg.FPS) or 60
 	cfg.Team = (cfg.Team == "Pirates" or cfg.Team == "Marines") and cfg.Team or "Marines"
@@ -75,8 +78,16 @@ local function initKaiv4SettingsState()
 			getgenv().Kaiv4AutoExecute = (cfg.AutoExecute == true)
 		end
 	end
+	if getgenv().Kaiv4AutoTrain == nil then
+		if saved.AutoTrain ~= nil then
+			getgenv().Kaiv4AutoTrain = (saved.AutoTrain == true)
+		else
+			getgenv().Kaiv4AutoTrain = (cfg.AutoTrain ~= false)
+		end
+	end
 	cfg.AutoHopFullMoon = getgenv().Kaiv4AutoHopFullMoon == true
 	cfg.AutoExecute = getgenv().Kaiv4AutoExecute == true
+	cfg.AutoTrain = getgenv().Kaiv4AutoTrain == true
 end
 
 initKaiv4SettingsState()
@@ -94,6 +105,37 @@ local function setAutoHopFullMoonEnabled(val)
 	saveKaiv4Settings(saved)
 end
 
+local function isAutoTrainEnabled()
+	return getgenv().Kaiv4AutoTrain == true
+end
+
+local function setAutoTrainEnabled(val)
+	local b = (val == true)
+	getgenv().Kaiv4AutoTrain = b
+	getKurinianConfig().AutoTrain = b
+	local saved = loadSavedKaiv4Settings()
+	saved.AutoTrain = b
+	saveKaiv4Settings(saved)
+end
+
+local function resetCharacterNow()
+	pcall(function()
+		local lp = game:GetService("Players").LocalPlayer
+		local char = lp and lp.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if hum then
+			hum.Health = 0
+			hum:ChangeState(Enum.HumanoidStateType.Dead)
+		end
+		if char and hum and hum.Health > 0 then
+			char:BreakJoints()
+		end
+		if type(status) == "function" then
+			status("Resetting character...")
+		end
+	end)
+end
+
 local function getAutoExecutePayload()
 	local cfg = getKurinianConfig()
 	local rawCfg = ""
@@ -107,11 +149,12 @@ local function getAutoExecutePayload()
 			table.insert(helpList, string.format("%q", tostring(a)))
 		end
 		rawCfg = string.format(
-			'getgenv().Kurinian = getgenv().Kurinian or {}; getgenv().Kurinian.ApiBaseUrl = %q; getgenv().Kurinian.Team = %q; getgenv().Kurinian.AutoHopFullMoon = %s; getgenv().Kurinian.AutoExecute = %s; getgenv().Kurinian.Main = { Account = {%s}, Tier = %d, Gear = %q, Training = %q, Method = %d, TurnKey = %q }; getgenv().Kurinian.Help = { Account = {%s}, Reset = %s }; ',
+			'getgenv().Kurinian = getgenv().Kurinian or {}; getgenv().Kurinian.ApiBaseUrl = %q; getgenv().Kurinian.Team = %q; getgenv().Kurinian.AutoHopFullMoon = %s; getgenv().Kurinian.AutoExecute = %s; getgenv().Kurinian.AutoTrain = %s; getgenv().Kurinian.Main = { Account = {%s}, Tier = %d, Gear = %q, Training = %q, Method = %d, TurnKey = %q }; getgenv().Kurinian.Help = { Account = {%s}, Reset = %s }; ',
 			cfg.ApiBaseUrl,
 			cfg.Team,
 			tostring(isAutoHopFullMoonEnabled()),
 			tostring(getgenv().Kaiv4AutoExecute == true),
+			tostring(isAutoTrainEnabled()),
 			table.concat(accList, ","),
 			tonumber(cfg.Main.Tier) or 6,
 			cfg.Main.Gear,
@@ -686,6 +729,38 @@ local tbl = {
 		arg.Rows[name] = btn
 		return btn
 	end,
+	ActionRow = function(arg, parent, name, labelText, buttonText, order, onClickFn)
+		local v = arg:Card(parent, 32, order)
+		v.Name = name
+		local v2 = arg:Text(v, labelText, 11, true, "muted")
+		v2.Size = UDim2.new(0.64, -10, 1, 0)
+		v2.Position = UDim2.fromOffset(9, 0)
+
+		local btn = arg:Create("TextButton", {
+			Name = name .. "_Button",
+			Size = UDim2.fromOffset(58, 20),
+			Position = UDim2.new(1, -67, 0.5, -10),
+			BackgroundColor3 = arg.Palette.accent,
+			BorderSizePixel = 0,
+			Text = tostring(buttonText or "Run"),
+			TextColor3 = Color3.fromRGB(255, 255, 255),
+			TextSize = 10,
+			Font = Enum.Font.GothamBold,
+			AutoButtonColor = true,
+			ZIndex = 6,
+		}, v)
+		arg:Corner(btn, 6)
+		arg:Stroke(btn, arg.Palette.border, 0.45, 1)
+
+		btn.MouseButton1Click:Connect(function()
+			if type(onClickFn) == "function" then
+				pcall(onClickFn)
+			end
+		end)
+
+		arg.Rows[name] = btn
+		return btn
+	end,
 	TabButton = function(arg, arg2, arg3, arg4)
 		local tween = arg:Create("TextButton", {
 			Name = "Tab_" .. arg3,
@@ -963,6 +1038,8 @@ local tbl = {
 		local Settings = arg:Page("Settings")
 		arg:ToggleRow(Settings, "auto_hop_fullmoon", "Auto Hop Full Moon", 1, isAutoHopFullMoonEnabled, setAutoHopFullMoonEnabled)
 		arg:ToggleRow(Settings, "auto_execute", "Auto Execute", 2, isAutoExecuteEnabled, setAutoExecuteEnabled)
+		arg:ToggleRow(Settings, "auto_train", "Auto Train", 3, isAutoTrainEnabled, setAutoTrainEnabled)
+		arg:ActionRow(Settings, "reset_character", "Reset Character", "Reset", 4, resetCharacterNow)
 		local flag = false
 
 		tween6.MouseButton1Click:Connect(function()
@@ -3990,6 +4067,11 @@ spawn(function()
 		end
 
 		if not v4 and not flag2 then
+			if not isAutoTrainEnabled() then
+				status("Auto Train OFF")
+				continue
+			end
+
 			status("Training")
 			if v5 == "raiding" then
 				status("Not enough fragments, farm fragments first")
@@ -4323,6 +4405,11 @@ spawn(function()
 				status("Waiting Full Moon...")
 			end
 		else
+			if not isAutoTrainEnabled() then
+				status("Auto Train OFF")
+				continue
+			end
+
 			status("Training | Follow")
 
 			if fn25() then
